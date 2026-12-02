@@ -43,6 +43,7 @@ def parse_args():
     parser.add_argument("--learning_rate", type=float, default=defaults.learning_rate)
     parser.add_argument("--batch_size", type=int, default=defaults.per_device_train_batch_size)
     parser.add_argument("--quantization", choices=["8bit", "4bit", "none"], default="none")
+    parser.add_argument("--precision", choices=["fp16", "bf16"], default="fp16")
     parser.add_argument("--logging_steps", type=int, default=50)
     parser.add_argument("--report_to", choices=["none", "wandb"], default="none")
     return parser.parse_args()
@@ -54,8 +55,9 @@ def make_tokenize_function(tokenizer):
         if messages[-1]["role"] != "assistant":
             raise ValueError("The last message of every record must be the assistant answer.")
 
-        prompt_ids = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True)
-        input_ids = tokenizer.apply_chat_template(messages)
+        # enable_thinking only affects templates that support it (Qwen3), Llama ignores it
+        prompt_ids = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, enable_thinking=False)
+        input_ids = tokenizer.apply_chat_template(messages, enable_thinking=False)
         if input_ids[:len(prompt_ids)] != prompt_ids:
             raise ValueError("The prompt is not a prefix of the full conversation; cannot mask it.")
 
@@ -121,17 +123,18 @@ def main():
     logger.info(f"Learned part of the sample:\n{tokenizer.decode(learned)}")
 
     # Model
+    dtype = torch.bfloat16 if args.precision == "bf16" else torch.float16
     quantization_config = None
     if args.quantization == "8bit":
         quantization_config = BitsAndBytesConfig(load_in_8bit=True)
     elif args.quantization == "4bit":
-        quantization_config = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
+        quantization_config = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=dtype)
 
     model = AutoModelForCausalLM.from_pretrained(
         args.base_model,
         cache_dir=CACHE_DIR,
         quantization_config=quantization_config,
-        torch_dtype=torch.float16,
+        torch_dtype=dtype,
         device_map="auto",
     )
     model.config.use_cache = False
@@ -156,7 +159,8 @@ def main():
         save_strategy="epoch",
         save_total_limit=3,
         logging_steps=args.logging_steps,
-        fp16=True,
+        fp16=args.precision == "fp16",
+        bf16=args.precision == "bf16",
         seed=DEFAULT_SEED,
         report_to=args.report_to,
         max_seq_length=longest,  # Data is already tokenized, so this truncates nothing
